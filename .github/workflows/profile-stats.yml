@@ -1,0 +1,85 @@
+name: Actualiser les statistiques publiques
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 6 * * *'
+  push:
+    paths:
+      - '.github/workflows/profile-stats.yml'
+permissions:
+  contents: write
+concurrency:
+  group: profile-stats
+  cancel-in-progress: false
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Générer le SVG à partir des données publiques
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import collections, json, os, urllib.request, html
+          from pathlib import Path
+          repos = []
+          page = 1
+          while True:
+              url = f'https://api.github.com/users/neosoda/repos?type=owner&per_page=100&page={page}'
+              req = urllib.request.Request(url, headers={'Authorization': 'Bearer ' + os.environ['GH_TOKEN'], 'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28'})
+              with urllib.request.urlopen(req, timeout=30) as response:
+                  batch = json.load(response)
+              if not isinstance(batch, list):
+                  raise RuntimeError('Unexpected API response')
+              repos.extend(r for r in batch if r.get('visibility') == 'public' and not r['private'] and not r['fork'] and r['name'].lower() != 'neosoda')
+              if len(batch) < 100:
+                  break
+              page += 1
+          active = [r for r in repos if not r['archived']]
+          stars = sum(r['stargazers_count'] for r in repos)
+          forks = sum(r['forks_count'] for r in repos)
+          langs = collections.Counter(r['language'] for r in active if r['language'])
+          top = ' / '.join(html.escape(k) for k,v in langs.most_common(4)) or 'Indisponible'
+          # Publicly visible contribution-calendar totals; never request repository names.
+          graph = ''
+          try:
+              query = '{ user(login: "neosoda") { contributionsCollection { contributionCalendar { totalContributions weeks { contributionDays { date contributionCount } } } } } }'
+              req = urllib.request.Request('https://api.github.com/graphql', data=json.dumps({'query': query}).encode(), headers={'Authorization': 'Bearer ' + os.environ['GH_TOKEN'], 'Content-Type': 'application/json'})
+              with urllib.request.urlopen(req, timeout=30) as response:
+                  result = json.load(response)
+              if result.get('errors'):
+                  raise RuntimeError('Contribution calendar unavailable')
+              cal = result['data']['user']['contributionsCollection']['contributionCalendar']
+              days = sorted((d for w in cal['weeks'] for d in w['contributionDays']), key=lambda d: d['date'])
+              days = [d for d in days if d['date'] <= __import__('datetime').datetime.now(__import__('datetime').timezone.utc).date().isoformat()]
+              recent = days[-30:]
+              counts = [d['contributionCount'] for d in recent]
+              maximum = max([1] + counts)
+              bars = ''.join(f'<rect x="{35+i*31}" y="{355-100*c/maximum:.1f}" width="22" height="{max(2,100*c/maximum):.1f}" rx="3" fill="{("#f4cb48" if c else "#39414b")}"><title>{d["date"]}: {c} contributions</title></rect>' for i,(d,c) in enumerate(zip(recent,counts)))
+              graph = f'<path d="M32 207H968" stroke="#39414b"/><text x="32" y="238" fill="#f4cb48" font-size="15" font-weight="700" letter-spacing="2">CONTRIBUTIONS / 30 DERNIERS JOURS</text><text x="968" y="238" text-anchor="end" fill="#b9c1cb" font-size="16">{sum(counts)} sur 30 j / {cal["totalContributions"]} sur 1 an</text>{bars}<text x="35" y="383" fill="#b9c1cb" font-size="13">{recent[0]["date"]}</text><text x="968" y="383" text-anchor="end" fill="#b9c1cb" font-size="13">{recent[-1]["date"]}</text>'
+          except Exception as exc:
+              print(f'Calendar not available: {type(exc).__name__}; repository statistics remain available.')
+          height = 405 if graph else 210
+          svg = f'''<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="{height}" viewBox="0 0 1000 {height}" role="img" aria-label="Statistiques publiques GitHub">
+          <rect x="1" y="1" width="998" height="{height-2}" rx="14" fill="#171b21" stroke="#39414b"/>
+          <g font-family="system-ui,Segoe UI,Arial,sans-serif"><text x="32" y="35" fill="#f4cb48" font-size="15" font-weight="700" letter-spacing="2">GITHUB PUBLIC / ACTUALISATION QUOTIDIENNE</text>
+          <g fill="#f5f6f7" font-size="42" font-weight="700"><text x="32" y="100">{len(active)}</text><text x="362" y="100">{stars}</text><text x="692" y="100">{forks}</text></g>
+          <g fill="#b9c1cb" font-size="17"><text x="32" y="128">Dépôts originaux actifs</text><text x="362" y="128">Étoiles des dépôts originaux</text><text x="692" y="128">Forks des dépôts originaux</text></g>
+          <path d="M32 150H968" stroke="#39414b"/><text x="32" y="180" fill="#b9c1cb" font-size="16">Langages principaux par nombre de dépôts actifs : <tspan fill="#f4cb48">{top}</tspan></text>{graph}</g></svg>'''
+          Path('assets').mkdir(exist_ok=True)
+          Path('assets/public-stats.svg').write_text(svg + '\n', encoding='utf-8')
+          PY
+      - name: Publier uniquement les changements
+        run: |
+          git add assets/public-stats.svg
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore: refresh public profile statistics"
+          git pull --rebase
+          git push
